@@ -20,6 +20,13 @@ type TLocalBookmark = Bookmark<typeof ItemLocation.LOCAL>
  * interrupt, claim items the mappings know nothing about.
  */
 export default interface ICacheStore {
+  /**
+   * Whether this store actually persists. NullCacheStore, which the no-cache
+   * test accounts use, does not; Account must keep treating those profiles as
+   * first-sync merges instead of reporting a lost cache every time.
+   */
+  readonly persistent?: boolean
+
   /** The stored cache, or null if there is none */
   load(): Promise<TLocalFolder | null>
 

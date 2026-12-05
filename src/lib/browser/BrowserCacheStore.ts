@@ -26,7 +26,7 @@ export default class BrowserCacheStore implements ICacheStore {
   }
 
   load(): Promise<Folder<typeof ItemLocation.LOCAL> | null> {
-    return this.storage.getCache()
+    return this.storage.getCacheOrNull()
   }
 
   async setTree(): Promise<void> {

@@ -5,6 +5,8 @@ import AdapterFactory from '../AdapterFactory'
 import Account from '../Account'
 import { IAccountData } from '../interfaces/AccountStorage'
 import {
+  CacheLostError,
+  MappingsLostError,
   ClientsideAdditionFailsafeError, ClientsideDeletionFailsafeError,
   CreateBookmarkError,
   FloccusError, GitPushError,
@@ -51,13 +53,27 @@ export default class NativeAccount extends Account {
   async init(): Promise<void> {
     console.log('initializing account ' + this.id)
 
-    await this.storage.initMappings()
-    await this.storage.initCache()
+    if (!(await this.storage.isMappingsInitialized())) {
+      await this.storage.initMappings()
+    }
+    // Initializing the account must not throw away a cache that survived a
+    // missing/corrupt mappings table: that cache is the common ancestor the
+    // next sync needs, and wiping it would make every server-only item look
+    // deleted and every local-only item look new.
+    if (!(await this.storage.getCacheOrNull())) {
+      await this.storage.initCache()
+    }
   }
 
   async isInitialized(): Promise<boolean> {
     try {
-      return await new NativeMappingsStore(this.storage.accountId).isInitialized()
+      // The cache is part of the account's initialized state, not just the
+      // mappings. A profile whose mappings table was lost still has a cache --
+      // and that is exactly the state Account must refuse to merge, rather
+      // than silently calling init() and replacing the empty mappings with a
+      // fresh set that makes the loss invisible.
+      return await new NativeMappingsStore(this.storage.accountId).isInitialized() ||
+        Boolean(await this.storage.getCacheOrNull())
     } catch (e) {
       console.log('Apparently not initialized, because:', e)
       return false
@@ -183,6 +199,12 @@ export default class NativeAccount extends Account {
       return i18n.getMessage('Error' + String(er.code).padStart(3, '0'), [
         er.paths.join(', '),
       ])
+    }
+    if (er instanceof CacheLostError) {
+      return er.message
+    }
+    if (er instanceof MappingsLostError) {
+      return er.message
     }
     if (er instanceof FloccusError && typeof er.code !== 'undefined') {
       return i18n.getMessage('Error' + String(er.code).padStart(3, '0'))

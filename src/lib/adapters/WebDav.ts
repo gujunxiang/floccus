@@ -9,13 +9,18 @@ import {
   DecryptionError, FileUnreadableError,
   HttpError, CancelledSyncError,
   LockFileError, MissingPermissionsError,
-  NetworkError, RedirectError, ResourceLockedError,
+  NetworkError, RedirectError, RemoteFileChangedError, ResourceLockedError,
   SlashError, FileSizeMismatch, FileSizeUnknown, InvalidUrlError
 } from '../../errors/Error'
 import { CapacitorHttp as Http } from '@capacitor/core'
 import Html from '../serializers/Html'
 import { IDeserializedFile } from '../interfaces/Serializer'
 import { Folder, TItemLocation } from '../Tree'
+import { ITombstone } from '../interfaces/Resource'
+import {
+  emptyTombstoneSidecar, formatTombstoneSidecar, ITombstoneSidecar, parseTombstoneSidecar,
+  recordDeletionsInSidecar, resetTombstoneSidecar, tombstonesSince
+} from '../TombstoneLog'
 
 declare const IS_BROWSER: boolean
 
@@ -34,6 +39,16 @@ export default class WebDavAdapter extends CachingAdapter {
   private committed = false
   // Write the file even if the tree hash didn't change, see mustPersistDerivedIds
   private alwaysUpload = false
+  /** The server tree as this sync read it, for deriving its deletions */
+  private initialTree: Folder<TItemLocation> | null = null
+  private sidecar: ITombstoneSidecar = emptyTombstoneSidecar()
+  // Whether this run's server-side deletions are user deletions
+  private recordsDeletions = true
+  private sidecarEtag: string | null = null
+  private sidecarExists = false
+  // The bookmark file as this sync read it, for WebDAV's conditional MOVE
+  private remoteEtag: string | null = null
+  private remoteExists = false
   constructor(server) {
     super(server)
     this.server = server
@@ -90,6 +105,10 @@ export default class WebDavAdapter extends CachingAdapter {
 
   getBookmarkTempURL() {
     return this.getBookmarkURL() + '.temp'
+  }
+
+  getTombstoneURL() {
+    return this.getBookmarkURL() + '.floccus.json'
   }
 
   // Percent-encode the bookmark_file portion of a destination URL for use in the
@@ -221,6 +240,8 @@ export default class WebDavAdapter extends CachingAdapter {
     }
 
     if (response.status === 200) {
+      this.remoteExists = true
+      this.remoteEtag = response.headers?.['ETag'] || response.headers?.['etag'] || null
       let xmlDocText = response.data
       if (IS_BROWSER) {
         const fileSize = await this.getRemoteFileSizeOrNull(fullUrl)
@@ -287,6 +308,9 @@ export default class WebDavAdapter extends CachingAdapter {
       }
       this.bookmarksCache = file.tree
       this.alwaysUpload = file.persistIds
+    } else {
+      this.remoteExists = false
+      this.remoteEtag = null
     }
 
     return response
@@ -303,6 +327,7 @@ export default class WebDavAdapter extends CachingAdapter {
     Logger.log('onSyncStart: begin')
     this.ended = false
     this.committed = false
+    this.recordsDeletions = true
 
     if (IS_BROWSER) {
       const browser = (await import('../browser-api')).default
@@ -333,6 +358,8 @@ export default class WebDavAdapter extends CachingAdapter {
     }
 
     const resp = await this.pullFromServer()
+    this.initialTree = resp.status === 200 ? this.bookmarksCache.copy(true) : null
+    await this.pullTombstoneSidecar(true)
 
     if (resp.status !== 200) {
       if (resp.status !== 404) {
@@ -369,11 +396,15 @@ export default class WebDavAdapter extends CachingAdapter {
     const alwaysUploadBefore = this.alwaysUpload
     const initialTreeHashBefore = this.initialTreeHash
     const treeBefore = this.bookmarksCache
+    const remoteEtagBefore = this.remoteEtag
+    const remoteExistsBefore = this.remoteExists
+    let changed = false
 
     try {
       this.bookmarksCache = this.bookmarksCache.clone(false)
       const newTreeHash = await this.bookmarksCache.hash(this.hashSettings)
       if (newTreeHash !== this.initialTreeHash || this.alwaysUpload) {
+        changed = true
         this.alwaysUpload = false
         const fullUrl = this.getBookmarkURL()
         let xbel = this.server.bookmark_file_type === 'xbel' ? createXBEL(this.bookmarksCache, this.highestId) : createHTML(this.bookmarksCache, this.highestId)
@@ -383,16 +414,49 @@ export default class WebDavAdapter extends CachingAdapter {
           xbel = JSON.stringify({ciphertext, salt})
         }
         await this.uploadBookmarkFile(fullUrl, this.server.bookmark_file_type === 'xbel' ? 'application/xml' : 'text/html', xbel)
+        // The file exists now; a second commit in this run (the reorderings)
+        // must not compare against the ETag we read before the first one.
+        this.remoteExists = true
+        this.remoteEtag = null
       } else {
         Logger.log('No changes to the server version necessary')
       }
+      if (changed) {
+        // A first upload has no server tree to diff against, but still needs
+        // a sidecar: the revision it returns is the baseline from which a
+        // later client without a cache can ask for deletions.
+        const nextSidecar = this.initialTree
+          ? recordDeletionsInSidecar(
+            this.sidecar,
+            this.initialTree,
+            this.bookmarksCache,
+            this.recordsDeletions
+          )
+          : resetTombstoneSidecar(this.sidecar)
+        try {
+          await this.putTombstoneSidecar(nextSidecar)
+          this.sidecar = nextSidecar
+        } catch (e) {
+          // The bookmark file is already committed. A failed sidecar write
+          // only costs the deletion memory for this run, never the data.
+          Logger.log('Could not persist the tombstone sidecar', e)
+        }
+        this.initialTree = this.bookmarksCache.copy(true)
+      }
+      if (!this.initialTree) {
+        // A commit with no content change still leaves the server with the
+        // tree in memory; later commits in this run need something to diff.
+        this.initialTree = this.bookmarksCache.copy(true)
+      }
       this.initialTreeHash = newTreeHash
       this.committed = true
-      return newTreeHash
+      return String(this.sidecar.seq)
     } catch (e) {
       this.alwaysUpload = alwaysUploadBefore
       this.initialTreeHash = initialTreeHashBefore
       this.bookmarksCache = treeBefore
+      this.remoteEtag = remoteEtagBefore
+      this.remoteExists = remoteExistsBefore
       throw e
     }
   }
@@ -408,6 +472,88 @@ export default class WebDavAdapter extends CachingAdapter {
     } finally {
       await this.freeLock()
     }
+  }
+
+  setDeletionRecording(records: boolean): void {
+    this.recordsDeletions = records
+  }
+
+  async getTombstonesSince(revision: string): Promise<ITombstone[]> {
+    return tombstonesSince(this.sidecar, revision)
+  }
+
+  private async pullTombstoneSidecar(load: boolean): Promise<void> {
+    this.sidecar = emptyTombstoneSidecar()
+    this.sidecarEtag = null
+    this.sidecarExists = false
+    if (!load) {
+      return
+    }
+    try {
+      const res = await this.downloadFile(this.getTombstoneURL())
+      if (res.status !== 200) {
+        if (res.status !== 404) {
+          Logger.log('Could not read the tombstone sidecar, continuing without it', res.status)
+        }
+        return
+      }
+      this.sidecarExists = true
+      this.sidecarEtag = res.headers['etag'] || res.headers['ETag'] || null
+      this.sidecar = parseTombstoneSidecar(await this.decodeTombstoneSidecar(res.data))
+    } catch (e) {
+      Logger.log('Could not read the tombstone sidecar, continuing without it', e)
+    }
+  }
+
+  private async putTombstoneSidecar(sidecar: ITombstoneSidecar): Promise<void> {
+    // If the sidecar was changed since it was read, the deletion log is
+    // stale: writing it would drop the other client's tombstones. The data
+    // file is already committed, so skip this run's deletions and let the
+    // next sync read that client's log.
+    try {
+      const res = await this.uploadFile(
+        this.getTombstoneURL(),
+        'application/json',
+        await this.encodeTombstoneSidecar(sidecar),
+        this.sidecarEtag
+          ? { ifMatch: this.sidecarEtag }
+          : this.sidecarExists
+            ? {}
+            : { ifNoneMatch: true }
+      )
+      this.sidecarExists = true
+      this.sidecarEtag = res.headers['etag'] || res.headers['ETag'] || null
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 412) {
+        throw new Error('The tombstone sidecar was changed by another client')
+      }
+      throw e
+    }
+  }
+
+  private async decodeTombstoneSidecar(data: string): Promise<string> {
+    if (!this.server.passphrase) {
+      return data
+    }
+    try {
+      const json = JSON.parse(data)
+      if (json && typeof json.ciphertext === 'string' && typeof json.salt === 'string') {
+        return await Crypto.decryptAES(this.server.passphrase, json.ciphertext, json.salt)
+      }
+    } catch (e) {
+      // Not an encrypted envelope: fall through and let the parser decide
+    }
+    return data
+  }
+
+  private async encodeTombstoneSidecar(sidecar: ITombstoneSidecar): Promise<string> {
+    const data = formatTombstoneSidecar(sidecar)
+    if (!this.server.passphrase) {
+      return data
+    }
+    const salt = Crypto.bufferToHexstr(Crypto.getRandomBytes(64))
+    const ciphertext = await Crypto.encryptAES(this.server.passphrase, data, salt)
+    return JSON.stringify({ ciphertext, salt })
   }
 
   /**
@@ -456,7 +602,7 @@ export default class WebDavAdapter extends CachingAdapter {
         if (IS_BROWSER) {
           await this.uploadFile(tempUrl, content_type, data)
           await this.verifyUploadedFileSize(tempUrl, expectedByteLength)
-          await this.moveFile(tempUrl, url)
+          await this.moveFile(tempUrl, url, this.remoteEtag)
         } else {
           await this.uploadFile(url, content_type, data)
         }
@@ -476,11 +622,11 @@ export default class WebDavAdapter extends CachingAdapter {
     }
   }
 
-  async uploadFile(url, content_type, data) {
+  async uploadFile(url, content_type, data, conditions: { ifMatch?: string, ifNoneMatch?: boolean } = {}) {
     if (IS_BROWSER) {
-      return this.uploadFileWeb(url, content_type, data)
+      return this.uploadFileWeb(url, content_type, data, conditions)
     } else {
-      return this.uploadFileNative(url, content_type, data)
+      return this.uploadFileNative(url, content_type, data, conditions)
     }
   }
 
@@ -507,24 +653,29 @@ export default class WebDavAdapter extends CachingAdapter {
     }
   }
 
-  async moveFile(url, destinationUrl) {
-    const move = () => IS_BROWSER ? this.moveFileWeb(url, destinationUrl) : this.moveFileNative(url, destinationUrl)
+  async moveFile(url, destinationUrl, ifMatch = null) {
+    const move = () => IS_BROWSER
+      ? this.moveFileWeb(url, destinationUrl, ifMatch)
+      : this.moveFileNative(url, destinationUrl, ifMatch)
     try {
       return await move()
     } catch (e) {
       // Some servers don't honor the `Overwrite: T` header and reject the MOVE
       // with a 409 when the destination already exists. Recover by deleting the
       // destination first and retrying the MOVE once.
-      if (e instanceof HttpError && e.status === 409) {
+      if (e instanceof RemoteFileChangedError) {
+        throw e
+      }
+      if (e instanceof HttpError && e.status === 409 && !ifMatch) {
         Logger.log('MOVE failed with 409, destination may already exist. Deleting destination and retrying MOVE.')
         await this.deleteBookmarkFile(destinationUrl)
-        return await move()
+        return move()
       }
       throw e
     }
   }
 
-  async uploadFileWeb(url, content_type, data) {
+  async uploadFileWeb(url, content_type, data, conditions: { ifMatch?: string, ifNoneMatch?: boolean } = {}) {
     const authString = Base64.encode(
       this.server.username + ':' + this.server.password
     )
@@ -534,7 +685,9 @@ export default class WebDavAdapter extends CachingAdapter {
         method: 'PUT',
         headers: {
           'Content-Type': content_type,
-          Authorization: 'Basic ' + authString
+          Authorization: 'Basic ' + authString,
+          ...(conditions.ifMatch ? { 'If-Match': conditions.ifMatch } : {}),
+          ...(conditions.ifNoneMatch ? { 'If-None-Match': '*' } : {}),
         },
         credentials: this.server.includeCredentials ? 'include' : 'omit',
         signal: this.abortSignal,
@@ -556,9 +709,10 @@ export default class WebDavAdapter extends CachingAdapter {
     if (res.status >= 300) {
       throw new HttpError(res.status, 'PUT')
     }
+    return res
   }
 
-  async uploadFileNative(url, content_type, data) {
+  async uploadFileNative(url, content_type, data, conditions: { ifMatch?: string, ifNoneMatch?: boolean } = {}) {
     const authString = Base64.encode(
       this.server.username + ':' + this.server.password
     )
@@ -570,6 +724,8 @@ export default class WebDavAdapter extends CachingAdapter {
         headers: {
           'Content-Type': content_type,
           Authorization: 'Basic ' + authString,
+          ...(conditions.ifMatch ? { 'If-Match': conditions.ifMatch } : {}),
+          ...(conditions.ifNoneMatch ? { 'If-None-Match': '*' } : {}),
         },
         data,
         disableRedirects: !this.server.allowRedirects,
@@ -590,6 +746,7 @@ export default class WebDavAdapter extends CachingAdapter {
     if (res.status >= 300) {
       throw new HttpError(res.status, 'PUT')
     }
+    return res
   }
 
   async deleteFileWeb(url) {
@@ -655,7 +812,7 @@ export default class WebDavAdapter extends CachingAdapter {
     return res
   }
 
-  async moveFileWeb(url, destinationUrl) {
+  async moveFileWeb(url, destinationUrl, ifMatch = null) {
     const authString = Base64.encode(
       this.server.username + ':' + this.server.password
     )
@@ -667,7 +824,8 @@ export default class WebDavAdapter extends CachingAdapter {
         headers: {
           Authorization: 'Basic ' + authString,
           Destination: this.encodeDestinationURL(destinationUrl),
-          Overwrite: 'T',
+          Overwrite: this.remoteExists ? 'T' : 'F',
+          ...(ifMatch ? { If: this.ifHeader(destinationUrl, ifMatch) } : {}),
         },
         signal: this.abortSignal,
         ...(!this.server.allowRedirects && {redirect: 'manual'}),
@@ -684,13 +842,16 @@ export default class WebDavAdapter extends CachingAdapter {
     if (res.status === 401 || res.status === 403) {
       throw new AuthenticationError()
     }
+    if (res.status === 412) {
+      throw new RemoteFileChangedError()
+    }
     if (res.status >= 300) {
       throw new HttpError(res.status, 'MOVE')
     }
     return res
   }
 
-  async moveFileNative(url, destinationUrl) {
+  async moveFileNative(url, destinationUrl, ifMatch = null) {
     const authString = Base64.encode(
       this.server.username + ':' + this.server.password
     )
@@ -702,7 +863,8 @@ export default class WebDavAdapter extends CachingAdapter {
         headers: {
           Authorization: 'Basic ' + authString,
           Destination: this.encodeDestinationURL(destinationUrl),
-          Overwrite: 'T',
+          Overwrite: this.remoteExists ? 'T' : 'F',
+          ...(ifMatch ? { If: this.ifHeader(destinationUrl, ifMatch) } : {}),
         },
         disableRedirects: !this.server.allowRedirects,
       })
@@ -719,11 +881,28 @@ export default class WebDavAdapter extends CachingAdapter {
       throw new RedirectError()
     }
 
+    if (res.status === 412) {
+      throw new RemoteFileChangedError()
+    }
     if (res.status >= 300) {
       throw new HttpError(res.status, 'MOVE')
     }
 
     return res
+  }
+
+  /**
+   * A WebDAV If header that binds the MOVE to the ETag we downloaded.
+   *
+   * The condition is evaluated against the destination, which is where the
+   * race we care about happens: if another client replaced the bookmark file
+   * since onSyncStart, its ETag no longer matches and the MOVE is refused.
+   * Servers are not required to support this; the lock file remains the
+   * primary safeguard for floccus-to-floccus syncs.
+   */
+  private ifHeader(destinationUrl: string, etag: string): string {
+    const quoted = etag.startsWith('"') ? etag : `"${etag.replace(/"/g, '')}"`
+    return `<${this.encodeDestinationURL(destinationUrl)}> ([${quoted}])`
   }
 
   async downloadFile(url) {

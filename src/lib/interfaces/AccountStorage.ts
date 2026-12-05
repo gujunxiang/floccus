@@ -47,6 +47,30 @@ export interface IAccountData {
   lastCheck?: number
   /** A check is due as soon as no other profile is syncing */
   checkScheduled?: boolean
+  /**
+   * The server revision the last successful sync left behind, for the history
+   * a tombstone is derived from (see TombstoneResource). Account data rather
+   * than the cache, because it has to survive a cache reset -- that is exactly
+   * the client that needs the deletions.
+   */
+  lastServerRevision?: string | null
+  /**
+   * The identities (see Tombstones#itemIdentityKey) of the items the last
+   * successful sync left behind. Also account data, and for the same reason:
+   * after a cache and mapping reset this is the only way to tell a stale local
+   * copy of a server-deleted item from an item the user added again. Local ids
+   * are meaningless in another profile, so exports strip it.
+   */
+  syncedItemIdentities?: string[] | null
+  /**
+   * Whether the stored sync cache may be used as the common ancestor.
+   *
+   * - unset: never synced; an initial merge is allowed
+   * - reset: the user reset the profile; an initial merge is allowed
+   * - valid: the last sync stored cache and mappings
+   * - lost: the profile had synced, but the cache is gone; refuse to merge
+   */
+  cacheState?: 'valid' | 'reset' | 'lost'
   [p: string]: any
 }
 
@@ -56,6 +80,8 @@ export default interface IAccountStorage {
   setAccountData(data:IAccountData, key:string): Promise<void>;
   deleteAccountData(): Promise<void>
   initCache(): Promise<void>
+  /** The stored cache, or null if this account has none */
+  getCacheOrNull(): Promise<Folder<typeof ItemLocation.LOCAL> | null>
   getCache(): Promise<Folder<typeof ItemLocation.LOCAL>>
   setCache(data): Promise<void>
   deleteCache(): Promise<void>
@@ -65,6 +91,7 @@ export default interface IAccountStorage {
    */
   getCacheStore(): ICacheStore
   initMappings(): Promise<void>;
+  isMappingsInitialized(): Promise<boolean>;
   getMappings(): Promise<Mappings>;
   setMappings(data): Promise<void>;
   deleteMappings(): Promise<void>;

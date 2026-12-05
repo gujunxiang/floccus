@@ -9,6 +9,8 @@ import ICacheStore from './interfaces/CacheStore'
  * simply starts from an empty cache the next time around.
  */
 export default class NullCacheStore implements ICacheStore {
+  readonly persistent = false
+
   async load(): Promise<Folder<typeof ItemLocation.LOCAL> | null> {
     return null
   }

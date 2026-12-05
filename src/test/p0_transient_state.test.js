@@ -14,9 +14,11 @@ import {
   clearLocalResource,
   createTestLocalRoot,
   DUMP_LOGS,
+  disableCachePersistence,
   expect,
   getEnv,
   seedTestRandom,
+  withSyncConnection,
 } from './utils'
 
 describe('Floccus', function() {
@@ -215,8 +217,7 @@ describe('Floccus', function() {
     it('should reinitialize cache and mappings on an explicit reset', async function() {
       const { localResource } = await syncedAccountWithDeletion()
       // What the UI's "reset cache" action does
-      await account.storage.initCache()
-      await account.storage.initMappings()
+      await account.reset()
 
       const reset = await storedState()
       expect(reset.cacheTitles).to.deep.equal([])
@@ -231,6 +232,148 @@ describe('Floccus', function() {
         server: ['gone', 'keep', 'new'],
       })
       expect((await storedState()).cacheTitles).to.deep.equal(['gone', 'keep', 'new'])
+    })
+
+    it('should refuse to merge when a previously synced cache disappears', async function() {
+      const localResource = await account.getResource()
+      const localRoot = (await localResource.getBookmarksTree(true)).id
+      await createBookmark(localResource, localRoot, 'keep')
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+
+      // An item that exists only on the server. With the cache gone, Merge
+      // would take it for a local creation and duplicate it; Default would
+      // need the cache to know which side is new.
+      await withSyncConnection(account, async() => {
+        const serverRoot = (await account.server.getBookmarksTree(true)).id
+        await account.server.createBookmark(new Bookmark({
+          title: 'serverOnly',
+          url: 'http://serveronly.example/',
+          parentId: serverRoot,
+          location: ItemLocation.SERVER,
+        }))
+      })
+
+      await account.storage.deleteCache()
+      await account.sync()
+
+      expect(account.getData().error).to.contain('E059')
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep'],
+        server: ['keep', 'serverOnly'],
+      })
+
+      // Starting over is explicit: after a reset the merge is allowed again.
+      await account.reset()
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep', 'serverOnly'],
+        server: ['keep', 'serverOnly'],
+      })
+    })
+
+    it('should refuse to sync when the mappings disappear but the cache remains', async function() {
+      const localResource = await account.getResource()
+      const localRoot = (await localResource.getBookmarksTree(true)).id
+      await createBookmark(localResource, localRoot, 'keep')
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(await account.storage.getCacheOrNull()).to.be.ok
+      expect(await account.storage.isMappingsInitialized()).to.equal(true)
+
+      await account.storage.deleteMappings()
+      await account.sync()
+
+      expect(account.getData().error).to.contain('E062')
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep'],
+        server: ['keep'],
+      })
+
+      await account.reset()
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep'],
+        server: ['keep'],
+      })
+    })
+
+    it('should allow a real first sync to merge', async function() {
+      const localResource = await account.getResource()
+      const localRoot = (await localResource.getBookmarksTree(true)).id
+      await createBookmark(localResource, localRoot, 'localOnly')
+
+      await withSyncConnection(account, async() => {
+        const serverRoot = (await account.server.getBookmarksTree(true)).id
+        await account.server.createBookmark(new Bookmark({
+          title: 'serverOnly',
+          url: 'http://serveronly.example/',
+          parentId: serverRoot,
+          location: ItemLocation.SERVER,
+        }))
+      })
+
+      expect(account.getData().cacheState).to.not.be.ok
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(account.getData().cacheState).to.equal('valid')
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['localOnly', 'serverOnly'],
+        server: ['localOnly', 'serverOnly'],
+      })
+    })
+
+    it('should treat an empty but valid cache as a normal sync', async function() {
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(account.getData().cacheState).to.equal('valid')
+
+      const localResource = await account.getResource()
+      const localRoot = (await localResource.getBookmarksTree(true)).id
+      await createBookmark(localResource, localRoot, 'addedLater')
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['addedLater'],
+        server: ['addedLater'],
+      })
+    })
+
+    it('should keep merging on every sync for a profile without cache persistence', async function() {
+      disableCachePersistence(account)
+      const localResource = await account.getResource()
+      const localRoot = (await localResource.getBookmarksTree(true)).id
+      await createBookmark(localResource, localRoot, 'keep')
+
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep'],
+        server: ['keep'],
+      })
+    })
+
+    it('should keep the valid cache state when a sync is cancelled', async function() {
+      const { localResource } = await syncedAccountWithDeletion()
+      const server = account.server
+      const originalRemoveBookmark = server.removeBookmark.bind(server)
+      server.removeBookmark = async() => { throw new CancelledSyncError() }
+      await account.sync()
+      server.removeBookmark = originalRemoveBookmark
+
+      expect(account.getData().error).to.contain('E026')
+      expect(account.getData().cacheState).to.equal('valid')
+      await account.sync()
+      expect(account.getData().error).to.not.be.ok
+      expect(account.getData().cacheState).to.equal('valid')
+      expect(await titles(localResource)).to.deep.equal({
+        local: ['keep', 'new'],
+        server: ['keep', 'new'],
+      })
     })
 
     it('should clear the continuation of a failed sync on an explicit reset', async function() {

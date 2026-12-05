@@ -3,6 +3,8 @@ import BrowserTree from './BrowserTree'
 import AdapterFactory from '../AdapterFactory'
 import Account from '../Account'
 import {
+  CacheLostError,
+  MappingsLostError,
   ClientsideAdditionFailsafeError, ClientsideDeletionFailsafeError,
   CreateBookmarkError,
   FloccusError, GitPushError,
@@ -54,8 +56,15 @@ export default class BrowserAccount extends Account {
       throw new LocalFolderNotFoundError()
     }
     await this.setData({rootPath: await BrowserTree.getPathFromLocalId(accData.localRoot)})
-    await this.storage.initMappings()
-    await this.storage.initCache()
+    // init() is not reset(). A cache or mappings table that survived a failed
+    // sync is the common ancestor the next one needs; wiping it here would
+    // turn every item into a new one and resurrect deletions.
+    if (!(await this.storage.isMappingsInitialized())) {
+      await this.storage.initMappings()
+    }
+    if (!(await this.storage.getCacheOrNull())) {
+      await this.storage.initCache()
+    }
     if (this.getData().localRoot !== 'tabs') {
       this.localTree = new BrowserTree(this.storage, accData.localRoot)
     }
@@ -149,6 +158,12 @@ export default class BrowserAccount extends Account {
     }
     if (er instanceof DropboxAmbiguousFileError) {
       return i18n.getMessage('Error' + String(er.code).padStart(3, '0'), [er.paths.join(', ')])
+    }
+    if (er instanceof CacheLostError) {
+      return er.message
+    }
+    if (er instanceof MappingsLostError) {
+      return er.message
     }
     if (er instanceof FloccusError && typeof er.code !== 'undefined') {
       return i18n.getMessage('Error' + String(er.code).padStart(3, '0'))

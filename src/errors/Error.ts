@@ -556,6 +556,39 @@ export class RemoteFileChangedError extends TransientError {
   }
 }
 
+/**
+ * The profile has synced before, but its cache and mappings are gone now.
+ *
+ * Without the cache there is no common ancestor: the server having an item the
+ * local side doesn't is indistinguishable from the local side having deleted
+ * it, and vice versa. Merging in that state resurrects deleted bookmarks and
+ * creates duplicates. Only an explicit reset may start over from that state.
+ */
+export class CacheLostError extends FloccusError {
+  public readonly code = 59
+  constructor() {
+    super('E059: The sync cache is missing. Reset this profile to start over and merge the server and local bookmarks again.')
+    Object.setPrototypeOf(this, CacheLostError.prototype)
+  }
+}
+
+/**
+ * The cache says this profile has synced, but the local<->server mappings are
+ * gone.
+ *
+ * Without both id directions the scanner cannot tell an item it already knows
+ * from a new one. A merge would pair by url/title and duplicate same-url items;
+ * a default sync would create the server's items locally and the local ones on
+ * the server. Refuse until the user explicitly resets.
+ */
+export class MappingsLostError extends FloccusError {
+  public readonly code = 62
+  constructor() {
+    super('E062: The sync mappings are missing. Reset this profile to rebuild them, then merge the server and local bookmarks again.')
+    Object.setPrototypeOf(this, MappingsLostError.prototype)
+  }
+}
+
 export class S3BucketNotFoundError extends FloccusError {
   public readonly code = 61
   public bucket: string

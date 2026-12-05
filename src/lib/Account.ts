@@ -6,27 +6,21 @@ import MergeSyncProcess from './strategies/Merge'
 import DefaultSyncProcess, { ISerializedSyncProcess } from './strategies/Default'
 import IAccountStorage, { IAccountData, IPendingChanges, TAccountStrategy } from './interfaces/AccountStorage'
 import { TAdapter } from './interfaces/Adapter'
-import { OrderFolderResource, TLocalTree } from './interfaces/Resource'
+import { ITombstone, OrderFolderResource, TombstoneResource, TLocalTree } from './interfaces/Resource'
 import IAccount from './interfaces/Account'
 import Mappings from './Mappings'
-import { isTest } from './isTest'
 import AsyncLock from 'async-lock'
 import CachingTreeWrapper from './CachingTreeWrapper'
 import { filterUnacceptedBookmarks } from './CacheTree'
 import { isOAuthAccount } from './AccountAuthorization'
+import { itemIdentities } from './Tombstones'
 import {
-  ClientsideAdditionFailsafeError,
-  ClientsideDeletionFailsafeError,
+  CacheLostError,
   FileUnreadableError,
   FloccusError,
   GitPushError,
-  InterruptedSyncError,
-  LocalFolderNotFoundError,
-  NetworkError,
-  RemoteFileChangedError,
+  MappingsLostError,
   ResourceLockedError,
-  ServersideAdditionFailsafeError,
-  ServersideDeletionFailsafeError,
   TransientError,
   UnexpectedFolderPathError,
   XbelParseError,
@@ -75,7 +69,10 @@ const accountLock = new AsyncLock()
  * left over from an export taken mid-sync makes sync() bail out every time, and
  * an old `lastSync` immediately flags the profile as out of date.
  */
-const VOLATILE_ACCOUNT_DATA = ['syncing', 'scheduled', 'error', 'isTransientError', 'errorCount', 'lastSync', 'lastAttempt', 'pendingChanges', 'lastCheck', 'checkScheduled', 'ignoredBookmarks'] as const
+// `cacheState` describes this installation's stored cache. An exported profile
+// has no cache and must start as a first sync, not refuse to merge because the
+// device it came from had one.
+const VOLATILE_ACCOUNT_DATA = ['syncing', 'scheduled', 'error', 'isTransientError', 'errorCount', 'lastSync', 'lastAttempt', 'pendingChanges', 'lastCheck', 'checkScheduled', 'ignoredBookmarks', 'cacheState', 'lastServerRevision', 'syncedItemIdentities'] as const
 
 function stripVolatileData(data: IAccountData): IAccountData {
   const cleanData = {...data}
@@ -180,6 +177,7 @@ export default class Account {
     await this.storage.initCache()
     await this.storage.initMappings()
     await this.clearContinuation()
+    await this.setData({ cacheState: 'reset' })
   }
 
   getLabel():string {
@@ -228,10 +226,42 @@ export default class Account {
 
   async setData(data:Partial<IAccountData>):Promise<void> {
     await dataLock.acquire(this.id, async() => {
-      const d = {...this.server.getData(), ...data}
+      const accountData = this.changesTombstoneScope(data)
+        ? { ...data, lastServerRevision: null, syncedItemIdentities: null }
+        : data
+      const d = {...this.server.getData(), ...accountData}
       await this.storage.setAccountData(d, null)
       this.server.setData(d)
     })
+  }
+
+  /**
+   * Whether this update makes the stored server revision and item identities
+   * meaningless: they describe the old local root or the old bookmark file.
+   * A revision from another file's history would derive deletions from commits
+   * that have nothing to do with this profile, and local ids from another root
+   * are a different set of items.
+   */
+  private changesTombstoneScope(data: Partial<IAccountData>): boolean {
+    if (!('localRoot' in data || 'rootPath' in data || 'bookmark_file' in data || 'bookmark_file_type' in data)) {
+      // Progress ticks and the like: don't build the account data for nothing
+      return false
+    }
+    const previous = this.getData()
+    if ('localRoot' in data && data.localRoot !== previous.localRoot) {
+      return true
+    }
+    if ('rootPath' in data && data.rootPath !== previous.rootPath) {
+      return true
+    }
+    const serverData = this.server.getData()
+    if ('bookmark_file' in data && data.bookmark_file !== serverData.bookmark_file) {
+      return true
+    }
+    if ('bookmark_file_type' in data && data.bookmark_file_type !== serverData.bookmark_file_type) {
+      return true
+    }
+    return false
   }
 
   async updateFromStorage():Promise<void> {
@@ -303,6 +333,7 @@ export default class Account {
         }
       }
 
+      let serverReset = false
       if (this.server.onSyncStart) {
         const needLock = (strategy || this.getData().strategy) !== 'slave'
         let status
@@ -338,9 +369,14 @@ export default class Account {
         if (status === false) {
           // The server lost what it had. A continuation from the old server
           // state may be younger than the file reset and must not be resumed
-          // after its cache and mappings are initialized again.
-          await this.clearContinuation()
-          await this.init()
+          // after its cache and mappings are initialized again. This is an
+          // explicit start-over, not a failure recovery path.
+          serverReset = true
+          await this.reset()
+          // reset() keeps the revision for a user-triggered reset, where the
+          // server history is still valid. Here it is not: the file the
+          // revision points into is gone.
+          await this.setData({ lastServerRevision: null, syncedItemIdentities: null })
         }
       }
 
@@ -351,13 +387,13 @@ export default class Account {
       Logger.log('Fetched mappings')
 
       Logger.log('Fetching cache')
-      const cacheTree = await this.storage.getCache()
+      const cacheInfo = await this.getCacheForSync()
       // The bookmarks the server would refuse were never on it, so they must be
       // no part of the tree the scanner diffs against the local one -- which
       // prepareSync filters the same way. The cache used to be filtered as it
       // was written; it is rows now and holds the tree as it is, so this is
       // where it happens.
-      filterUnacceptedBookmarks(cacheTree, (bm) => this.server.acceptsBookmark(bm))
+      filterUnacceptedBookmarks(cacheInfo.tree, (bm) => this.server.acceptsBookmark(bm))
       Logger.log('Fetched cache')
 
       Logger.log('Fetching pending continuation')
@@ -408,7 +444,7 @@ export default class Account {
         // Same if the pending continuation was overridden by a different strategy
         // same if the continuation is older than half an hour. We don't want old zombie continuations
 
-        const { strategyClass, direction } = Account.chooseStrategy(strategy || this.getData().strategy, cacheTree)
+        const { strategyClass, direction } = Account.chooseStrategy(strategy || this.getData().strategy, cacheInfo)
 
         Logger.log('Creating new sync process')
         this.syncProcess = new strategyClass(
@@ -419,9 +455,22 @@ export default class Account {
             await this.progressCallback(progress, actionsDone)
           }
         )
-        this.syncProcess.setCacheTree(cacheTree)
+        this.syncProcess.setCacheTree(cacheInfo.tree)
         if (direction) {
           this.syncProcess.setDirection(direction)
+        }
+        // Only a merge with no cache needs the history's deletions: it would
+        // otherwise take every local item the server no longer has for a new
+        // one. A default sync infers them from its cache (and below the
+        // server plan, through the concurrent-removal reconciliation, which is
+        // where a deletion it did not know about belongs); a one-way strategy
+        // mirrors one side to the other and honours no deletions of its own.
+        if (strategyClass === MergeSyncProcess) {
+          this.syncProcess.setTombstones(serverReset ? [] : await this.getTombstonesSinceLastSync())
+          // A content-matched tombstone only deletes an item the last sync
+          // actually synced -- see Default#applyTombstones. Without this record
+          // (a profile from before it existed) such a tombstone deletes nothing.
+          this.syncProcess.setTombstoneIdentities(this.getData().syncedItemIdentities)
         }
       } else {
         // if there is a pending continuation, we resume it (see construction above)
@@ -429,9 +478,17 @@ export default class Account {
         // When resuming a continuation, the CachingTreeWrapper is usually not initialized yet, because the localTree is
         // set from the persisted continuation
         Logger.log('Fetching local bookmarks tree')
-        this.syncProcess.setCacheTree(cacheTree)
+        this.syncProcess.setCacheTree(cacheInfo.tree)
         // Allow Caching of the local tree
         await this.localCachingResource.getBookmarksTree()
+      }
+
+      if (typeof this.server.setDeletionRecording === 'function') {
+        // Only the merge strategies carry the user's deletions to the server.
+        // An overwrite removes what it must to mirror the local tree, and a
+        // history-derived tombstone must not take those removals for deletions
+        // (see IAdapter#setDeletionRecording).
+        this.server.setDeletionRecording(!(this.syncProcess instanceof UnidirectionalSyncProcess))
       }
 
       if (this.onSyncProcessCreated) {
@@ -466,6 +523,13 @@ export default class Account {
       // a tree. This runs once per sync, so the extra copy doesn't matter here.
       const cache = await this.localCachingResource.getCacheTree()
       this.syncProcess.filterOutUnacceptedBookmarks(cache)
+      // The identities a later reset needs to tell a stale copy of a deleted
+      // item from one the user added again (see Default#applyTombstones). Only
+      // for a backend whose history can yield deletions; the cache is the
+      // state the server acknowledged, so those are the items actually synced.
+      const syncedItemIdentities = 'getTombstonesSince' in this.server
+        ? itemIdentities(cache)
+        : null
 
       if (mappings) {
         // Remove superfluous items from mappings
@@ -494,16 +558,20 @@ export default class Account {
       // A resumed run didn't read the local tree, so it can't tell; the count
       // of the run it resumed stays
       const ignoredBookmarks = this.syncProcess.getIgnoredBookmarksCount()
+      const lastServerRevision = this.tombstoneRevisionOf(this.syncProcess.getCommittedRevision())
       await this.setData({
         error: null,
         errorCount: 0,
         syncing: false,
         scheduled: false,
+        cacheState: 'valid',
         lastSync: Date.now(),
         // Whatever a check found has been synced now
         pendingChanges: null,
         checkScheduled: false,
         ...(typeof ignoredBookmarks === 'number' ? { ignoredBookmarks } : {}),
+        ...(lastServerRevision ? { lastServerRevision } : {}),
+        ...(syncedItemIdentities ? { syncedItemIdentities } : {}),
       })
 
       await this.clearContinuation()
@@ -514,21 +582,6 @@ export default class Account {
     } catch (e) {
       console.log(e)
       const message = await Account.stringifyError(e)
-
-      // Catch MappingFailureError and gracefully resume with reset cache
-      if (matchAllErrors(e, e => e.code === 48)) {
-        Logger.log('Caught MappingFailureError: Gracefully resuming with reset cache and forceSync:true')
-        // Clear the syncing flag first: init() can fail (e.g. when the local
-        // folder went away mid-sync) and a profile that is stuck on syncing:true
-        // never syncs again.
-        this.syncProcess = null
-        this.localCachingResource = null
-        await this.setData({ syncing: false })
-        this.syncing = false
-        await this.init()
-        await this.clearContinuation()
-        return this.sync(strategy, true)
-      }
 
       console.error('Syncing failed with', message)
       Logger.log('Syncing failed with', message)
@@ -542,37 +595,19 @@ export default class Account {
         }
       }
 
-      // A failure only keeps the cache, mappings and continuation when it is
-      // worth retrying from where it stopped: re-initializing empties them,
-      // and the next sync then takes every item for a new one -- resurrecting
-      // deletions and duplicating items. Anything else is cleared and re-init()ed.
-      const keepsContinuation = !matchAllErrors(e, e => ![
-        new InterruptedSyncError().code,
-        new NetworkError().code,
-        // Don't throw away cache and mappings over a folder that may well come
-        // back -- and init() would only throw this same error again anyway.
-        new LocalFolderNotFoundError().code,
-        new ServersideAdditionFailsafeError(0).code,
-        new ServersideDeletionFailsafeError(0).code,
-        new ClientsideAdditionFailsafeError(0).code,
-        new ClientsideDeletionFailsafeError(0).code,
-        // Truly transient file-backend errors: a locked or rejected upload, a
-        // file that couldn't be read or parsed, or one another client changed
-        // under us. Resuming from the persisted continuation recovers.
-        new GitPushError('').code,
-        new FileUnreadableError().code,
-        new XbelParseError().code,
-        new ResourceLockedError().code,
-        new RemoteFileChangedError().code,
-      ].includes(e.code) && (!isTest || e.code !== 26))
-
-      if (keepsContinuation) {
-        await this.persistFinalProgress()
-      }
+      // Keep the cache, mappings and continuation whatever went wrong.
+      // Re-initializing empties them, and the next sync then takes every item
+      // for a new one -- resurrecting deletions and duplicating items. Only an
+      // explicit reset may re-initialize the account.
+      await this.persistFinalProgress()
 
       this.syncing = false
 
       const isTransient = matchAllErrors(e, isTransientFailure)
+
+      if (e instanceof CacheLostError) {
+        await this.setData({ cacheState: 'lost' })
+      }
 
       await this.setData({
         error: message,
@@ -581,10 +616,6 @@ export default class Account {
         syncing: false,
         scheduled: false,
       })
-      if (!keepsContinuation) {
-        await this.clearContinuation()
-        await this.init()
-      }
     }
 
     this.syncProcess = null
@@ -592,7 +623,39 @@ export default class Account {
     await Logger.persist()
   }
 
-  private static chooseStrategy(strategy: TAccountStrategy, cacheTree: Folder<typeof ItemLocation.LOCAL>): {
+  /**
+   * Read the cache together with the state that says whether it may be used as
+   * the common ancestor. An empty tree is a valid cache; a missing one is not
+   * an invitation to merge after the profile has synced before.
+   */
+  private async getCacheForSync(): Promise<{
+    tree: Folder<typeof ItemLocation.LOCAL>
+    hasCache: boolean
+    cacheState?: IAccountData['cacheState']
+    lastSync?: number
+    persistent: boolean
+    mappingsInitialized: boolean
+  }> {
+    const store = this.storage.getCacheStore()
+    const stored = await store.load()
+    return {
+      tree: stored || new Folder({ id: 0, location: ItemLocation.LOCAL }),
+      hasCache: stored !== null,
+      cacheState: this.getData().cacheState,
+      lastSync: this.getData().lastSync,
+      persistent: store.persistent !== false,
+      mappingsInitialized: await this.storage.isMappingsInitialized(),
+    }
+  }
+
+  private static chooseStrategy(strategy: TAccountStrategy, cache: {
+    tree: Folder<typeof ItemLocation.LOCAL>
+    hasCache: boolean
+    cacheState?: IAccountData['cacheState']
+    lastSync?: number
+    persistent: boolean
+    mappingsInitialized: boolean
+  }): {
     strategyClass: typeof DefaultSyncProcess|typeof MergeSyncProcess|typeof UnidirectionalSyncProcess,
     direction?: TItemLocation
   } {
@@ -604,13 +667,75 @@ export default class Account {
         Logger.log('Using "merge overwrite" strategy (no cache available)')
         return { strategyClass: UnidirectionalSyncProcess, direction: ItemLocation.SERVER }
       default:
-        if (!cacheTree.children?.length) {
+        if (cache.hasCache) {
+          if (cache.persistent && !cache.mappingsInitialized) {
+            throw new MappingsLostError()
+          }
+          Logger.log('Using "default" strategy')
+          return { strategyClass: DefaultSyncProcess }
+        }
+        if (
+          !cache.persistent ||
+          cache.cacheState === 'reset' ||
+          (typeof cache.cacheState === 'undefined' && typeof cache.lastSync === 'undefined')
+        ) {
           Logger.log('Using "merge default" strategy (no cache available)')
           return { strategyClass: MergeSyncProcess }
         }
-        Logger.log('Using "default" strategy')
-        return { strategyClass: DefaultSyncProcess }
+        throw new CacheLostError()
     }
+  }
+
+  /**
+   * The items the server history records as deleted since this account last
+   * synced successfully.
+   *
+   * Nothing here may fail the sync: an account whose server has no history (or
+   * whose revision it cannot find in it) still has to sync, and a missing
+   * tombstone only means an old deletion may be undone by a client with a fresh
+   * cache -- the behaviour before there were any.
+   */
+  private async getTombstonesSinceLastSync(): Promise<ITombstone[]> {
+    if (!('getTombstonesSince' in this.server)) {
+      return []
+    }
+    const revision = this.getData().lastServerRevision
+    if (!revision) {
+      Logger.log('No server revision from a previous sync, cannot derive deletions from the history')
+      return []
+    }
+    const server = this.server as TAdapter & TombstoneResource<typeof ItemLocation.SERVER>
+    try {
+      const tombstones = await server.getTombstonesSince(revision)
+      if (tombstones.length) {
+        Logger.log(
+          `${tombstones.length} deletions recorded in the server history since ${revision}: ` +
+          tombstones.map((t) => `${t.type}:${t.id ?? t.url ?? t.title}`).join(', ')
+        )
+      } else {
+        Logger.log(`No deletions recorded in the server history since ${revision}`)
+      }
+      return tombstones
+    } catch (e) {
+      Logger.log('Could not derive deletions from the server history', e)
+      return []
+    }
+  }
+
+  /**
+   * The revision to remember for the next sync's tombstone derivation, or null
+   * when there is no history to derive them from. `per-action` and `committed`
+   * are the sync process's markers for "the server plan is durable", not
+   * revisions an adapter could ask its history about.
+   */
+  private tombstoneRevisionOf(committedRevision: string | null): string | null {
+    if (!committedRevision || !('getTombstonesSince' in this.server)) {
+      return null
+    }
+    if (committedRevision === 'per-action' || committedRevision === 'committed') {
+      return null
+    }
+    return committedRevision
   }
 
   /**
@@ -665,8 +790,8 @@ export default class Account {
           }
         }
 
-        const cacheTree = await this.storage.getCache()
-        filterUnacceptedBookmarks(cacheTree, (bm) => this.server.acceptsBookmark(bm))
+        const cache = await this.getCacheForSync()
+        filterUnacceptedBookmarks(cache.tree, (bm) => this.server.acceptsBookmark(bm))
 
         let serverReset = false
         if (this.server.onSyncStart) {
@@ -674,24 +799,28 @@ export default class Account {
           serverReset = (await this.server.onSyncStart(false, false)) === false
         }
 
-        const { strategyClass, direction } = Account.chooseStrategy(strategy, cacheTree)
-        if (serverReset || strategyClass === MergeSyncProcess) {
-          // The server lost what it had (a sync would init() the account) or
-          // the profile never synced: a sync starts from scratch either way
+        if (serverReset) {
           pendingChanges = { local: 0, server: 0, initial: true }
         } else {
-          const mappings = await this.storage.getMappings()
-          // Not storage.getCacheStore(): nothing of this may reach the stored cache
-          const localTree = new CachingTreeWrapper(await this.getResource())
-          const syncProcess = new strategyClass(mappings, localTree, this.server, async() => { /* persists nothing */ })
-          syncProcess.setCacheTree(cacheTree)
-          if (direction) {
-            syncProcess.setDirection(direction)
+          const { strategyClass, direction } = Account.chooseStrategy(strategy, cache)
+          if (strategyClass === MergeSyncProcess) {
+            // The profile never synced, was explicitly reset, or has no cache
+            // to persist at all: a sync starts from scratch.
+            pendingChanges = { local: 0, server: 0, initial: true }
+          } else {
+            const mappings = await this.storage.getMappings()
+            // Not storage.getCacheStore(): nothing of this may reach the stored cache
+            const localTree = new CachingTreeWrapper(await this.getResource())
+            const syncProcess = new strategyClass(mappings, localTree, this.server, async() => { /* persists nothing */ })
+            syncProcess.setCacheTree(cache.tree)
+            if (direction) {
+              syncProcess.setDirection(direction)
+            }
+            syncProcess.setPlanOnly()
+            await syncProcess.sync()
+            const { local, server } = syncProcess.getPendingChanges()
+            pendingChanges = local || server ? { local, server } : null
           }
-          syncProcess.setPlanOnly()
-          await syncProcess.sync()
-          const { local, server } = syncProcess.getPendingChanges()
-          pendingChanges = local || server ? { local, server } : null
         }
       }
 
@@ -712,6 +841,7 @@ export default class Account {
         error: message,
         isTransientError: isTransient,
         errorCount: this.getData().errorCount + 1,
+        ...(e instanceof CacheLostError ? { cacheState: 'lost' } : {}),
       })
       return undefined
     } finally {

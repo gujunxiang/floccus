@@ -178,12 +178,15 @@ export default class BrowserAccountStorage {
   }
 
   async getCache() {
+    return (await this.getCacheOrNull()) ||
+      Folder.hydrate({ location: ItemLocation.LOCAL })
+  }
+
+  async getCacheOrNull() {
     const data = await BrowserAccountStorage.getEntry(
       `bookmarks[${this.accountId}].cache`
     )
-    return Folder.hydrate(
-      data && Object.keys(data).length ? data : { location: ItemLocation.LOCAL }
-    )
+    return data && Object.keys(data).length ? Folder.hydrate(data) : null
   }
 
   async setCache(data) {
@@ -204,6 +207,13 @@ export default class BrowserAccountStorage {
       `bookmarks[${this.accountId}].mappings`,
       {}
     )
+  }
+
+  async isMappingsInitialized() {
+    const data = await BrowserAccountStorage.getEntry(
+      `bookmarks[${this.accountId}].mappings`
+    )
+    return Boolean(data && Object.keys(data).length)
   }
 
   async getMappings() {

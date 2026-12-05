@@ -21,6 +21,11 @@ import {
 import { CapacitorHttp as Http } from '@capacitor/core'
 import { Folder, TItemLocation } from '../Tree'
 import { EMPTY_PAYLOAD_HASH, s3UriEncode, sha256Hex, signS3Request } from '../S3Signer'
+import { ITombstone } from '../interfaces/Resource'
+import {
+  emptyTombstoneSidecar, formatTombstoneSidecar, ITombstoneSidecar, parseTombstoneSidecar,
+  recordDeletionsInSidecar, resetTombstoneSidecar, tombstonesSince
+} from '../TombstoneLog'
 
 declare const IS_BROWSER: boolean
 
@@ -68,6 +73,12 @@ export default class S3Adapter extends CachingAdapter {
   // ETag of the bookmarks object as downloaded, null if there was none
   private remoteEtag: string | null = null
   private conditionalWritesUnsupported = false
+  /** The server tree as this sync read it, for deriving its deletions */
+  private initialTree: Folder<TItemLocation> | null = null
+  private sidecar: ITombstoneSidecar = emptyTombstoneSidecar()
+  private sidecarEtag: string | null = null
+  // Whether this run's server-side deletions are user deletions
+  private recordsDeletions = true
 
   constructor(server) {
     super(server)
@@ -142,6 +153,10 @@ export default class S3Adapter extends CachingAdapter {
 
   getLockKey(): string {
     return this.getBookmarkKey() + '.lock'
+  }
+
+  getTombstoneKey(): string {
+    return this.getBookmarkKey() + '.floccus.json'
   }
 
   /**
@@ -483,6 +498,7 @@ export default class S3Adapter extends CachingAdapter {
     Logger.log('onSyncStart: begin')
     this.ended = false
     this.committed = false
+    this.recordsDeletions = true
 
     if (this.server.bookmark_file[0] === '/') {
       throw new SlashError()
@@ -514,6 +530,8 @@ export default class S3Adapter extends CachingAdapter {
 
     // If this throws, Account#sync calls onSyncFail, which frees the lock
     const resp = await this.pullFromServer()
+    this.initialTree = resp.status === 200 ? this.bookmarksCache.copy(true) : null
+    await this.pullTombstoneSidecar(true)
 
     this.initialTreeHash = await this.bookmarksCache.hash(this.hashSettings)
 
@@ -550,11 +568,13 @@ export default class S3Adapter extends CachingAdapter {
     const initialTreeHashBefore = this.initialTreeHash
     const remoteEtagBefore = this.remoteEtag
     const treeBefore = this.bookmarksCache
+    let changed = false
 
     try {
       this.bookmarksCache = this.bookmarksCache.clone(false)
       const newTreeHash = await this.bookmarksCache.hash(this.hashSettings)
       if (newTreeHash !== this.initialTreeHash) {
+        changed = true
         let content = this.server.bookmark_file_type === 'xbel'
           ? createXBEL(this.bookmarksCache, this.highestId)
           : createHTML(this.bookmarksCache, this.highestId)
@@ -579,9 +599,37 @@ export default class S3Adapter extends CachingAdapter {
       } else {
         Logger.log('No changes to the server version necessary')
       }
+      if (changed) {
+        // A first upload has no server tree to diff against, but still needs
+        // a sidecar: the revision it returns is the baseline from which a
+        // later client without a cache can ask for deletions.
+        const nextSidecar = this.initialTree
+          ? recordDeletionsInSidecar(
+            this.sidecar,
+            this.initialTree,
+            this.bookmarksCache,
+            this.recordsDeletions
+          )
+          : resetTombstoneSidecar(this.sidecar)
+        try {
+          await this.putTombstoneSidecar(nextSidecar)
+          this.sidecar = nextSidecar
+        } catch (e) {
+          // The data file is already committed. Failing now would send the
+          // next sync through the same server plan again; keep the old log
+          // instead and leave this deletion to the history-based fallbacks.
+          Logger.log('Could not persist the tombstone sidecar', e)
+        }
+        this.initialTree = this.bookmarksCache.copy(true)
+      }
+      if (!this.initialTree) {
+        // A commit with no content change still leaves the server with the
+        // tree in memory; later commits in this run need something to diff.
+        this.initialTree = this.bookmarksCache.copy(true)
+      }
       this.initialTreeHash = newTreeHash
       this.committed = true
-      return this.remoteEtag || newTreeHash
+      return String(this.sidecar.seq)
     } catch (e) {
       this.initialTreeHash = initialTreeHashBefore
       this.remoteEtag = remoteEtagBefore
@@ -601,6 +649,74 @@ export default class S3Adapter extends CachingAdapter {
     } finally {
       await this.freeLock()
     }
+  }
+
+  setDeletionRecording(records: boolean): void {
+    this.recordsDeletions = records
+  }
+
+  async getTombstonesSince(revision: string): Promise<ITombstone[]> {
+    return tombstonesSince(this.sidecar, revision)
+  }
+
+  private async pullTombstoneSidecar(load: boolean): Promise<void> {
+    this.sidecar = emptyTombstoneSidecar()
+    this.sidecarEtag = null
+    if (!load) {
+      return
+    }
+    try {
+      const res = await this.request('GET', this.getTombstoneKey())
+      if (res.status !== 200) {
+        if (res.status !== 404) {
+          Logger.log('Could not read the tombstone sidecar, continuing without it', res.status)
+        }
+        return
+      }
+      this.sidecarEtag = res.headers['etag'] || null
+      this.sidecar = parseTombstoneSidecar(await this.decodeTombstoneSidecar(res.data))
+    } catch (e) {
+      Logger.log('Could not read the tombstone sidecar, continuing without it', e)
+    }
+  }
+
+  private async putTombstoneSidecar(sidecar: ITombstoneSidecar): Promise<void> {
+    const body = await this.encodeTombstoneSidecar(sidecar)
+    const res = await this.putObject(
+      this.getTombstoneKey(),
+      'application/json',
+      body,
+      this.sidecarEtag ? { ifMatch: this.sidecarEtag } : { ifNoneMatch: true }
+    )
+    if (res.status === 412) {
+      throw new Error('The tombstone sidecar was changed by another client')
+    }
+    this.sidecarEtag = res.headers['etag'] || null
+  }
+
+  private async decodeTombstoneSidecar(data: string): Promise<string> {
+    if (!this.server.passphrase) {
+      return data
+    }
+    try {
+      const json = JSON.parse(data)
+      if (json && typeof json.ciphertext === 'string' && typeof json.salt === 'string') {
+        return await Crypto.decryptAES(this.server.passphrase, json.ciphertext, json.salt)
+      }
+    } catch (e) {
+      // Not an encrypted envelope: fall through and let the parser decide
+    }
+    return data
+  }
+
+  private async encodeTombstoneSidecar(sidecar: ITombstoneSidecar): Promise<string> {
+    const data = formatTombstoneSidecar(sidecar)
+    if (!this.server.passphrase) {
+      return data
+    }
+    const salt = Crypto.bufferToHexstr(Crypto.getRandomBytes(64))
+    const ciphertext = await Crypto.encryptAES(this.server.passphrase, data, salt)
+    return JSON.stringify({ ciphertext, salt })
   }
 }
 

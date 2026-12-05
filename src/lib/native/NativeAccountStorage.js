@@ -158,10 +158,14 @@ export default class NativeAccountStorage {
   }
 
   async getCache() {
-    const root = await this.cacheStore.load()
+    const root = await this.getCacheOrNull()
     // No cache stored: an empty root, which is what an account that has never
     // synced has always been handed here
     return root || Folder.hydrate({location: ItemLocation.LOCAL})
+  }
+
+  async getCacheOrNull() {
+    return this.cacheStore.load()
   }
 
   async setCache(data) {
